@@ -1,0 +1,7 @@
+bin/
+obj/
+*.ncb
+*.suo
+*.user
+*.bak
+__pycache__/
