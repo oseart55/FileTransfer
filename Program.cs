@@ -56,23 +56,20 @@ namespace MC55FileServer
             Text = "File Server";
             MinimizeBox = false; // makes the title-bar button close the app instead of hiding it
 
-            // Add the Fill control first so the docked Top/Bottom controls are laid out around it.
+            // Positioned by LayoutControls rather than docking: the Compact Framework
+            // docks in a different order than the desktop, which let the log box
+            // cover the top of the label.
+            infoLabel = new Label();
+            Controls.Add(infoLabel);
+
             logBox = new TextBox();
             logBox.Multiline = true;
             logBox.ReadOnly = true;
             logBox.ScrollBars = ScrollBars.Vertical;
-            logBox.Dock = DockStyle.Fill;
             Controls.Add(logBox);
-
-            infoLabel = new Label();
-            infoLabel.Dock = DockStyle.Top;
-            infoLabel.Height = 70;
-            Controls.Add(infoLabel);
 
             exitButton = new Button();
             exitButton.Text = "Stop && Exit";
-            exitButton.Dock = DockStyle.Bottom;
-            exitButton.Height = 36;
             exitButton.Click += new EventHandler(OnExitClick);
             Controls.Add(exitButton);
 
@@ -84,11 +81,44 @@ namespace MC55FileServer
 
             pin = new Random().Next(1000, 10000).ToString();
             infoLabel.Text = "IP: " + GetLocalIPs() + "\r\nPort: " + Port + "\r\nPIN: " + pin;
+            LayoutControls();
 
             running = true;
             serverThread = new Thread(new ThreadStart(ServerLoop));
             serverThread.IsBackground = true;
             serverThread.Start();
+        }
+
+        protected override void OnResize(EventArgs e)
+        {
+            base.OnResize(e);
+            LayoutControls();
+        }
+
+        // Label on top sized to its text, button on the bottom, log box in between.
+        void LayoutControls()
+        {
+            if (infoLabel == null || exitButton == null || logBox == null) return;
+            int w = ClientSize.Width, h = ClientSize.Height;
+            if (w <= 0 || h <= 0) return;
+
+            float dpi = 96;
+            int textH = 0;
+            using (System.Drawing.Graphics g = CreateGraphics())
+            {
+                dpi = g.DpiY;
+                string t = infoLabel.Text;
+                if (t == null || t.Length == 0) t = "X";
+                textH = (int)g.MeasureString(t, infoLabel.Font).Height;
+            }
+            int pad = (int)(4 * dpi / 96);
+            int labelH = textH + pad * 2;
+            int buttonH = (int)(36 * dpi / 96);
+
+            infoLabel.Bounds = new System.Drawing.Rectangle(pad, pad, w - pad * 2, labelH - pad);
+            exitButton.Bounds = new System.Drawing.Rectangle(0, h - buttonH, w, buttonH);
+            int logTop = labelH + pad;
+            logBox.Bounds = new System.Drawing.Rectangle(0, logTop, w, Math.Max(0, h - buttonH - logTop));
         }
 
         void OnKeepAwake(object sender, EventArgs e)
