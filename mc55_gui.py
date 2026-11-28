@@ -8,6 +8,8 @@ Keep mc55.py in the same folder as this file.
 - Drag files/folders from your desktop or file manager onto the file list
   (or onto a folder) to copy them to the device.
 - Drag files/folders from the file list out to your desktop to copy them off.
+- Remote… shows the device's screen (click to tap), running programs,
+  registry and status (needs File Server 1.1+ on the device).
 """
 import os
 import shutil
@@ -24,6 +26,7 @@ from PySide6.QtWidgets import (
 )
 
 from mc55 import PORT, Device
+from mc55_remote import RemoteWindow
 
 PATH_ROLE = Qt.UserRole
 KIND_ROLE = Qt.UserRole + 1
@@ -197,12 +200,14 @@ class MainWindow(QMainWindow):
         self.download_btn = btn("Download…", QStyle.SP_ArrowDown, self.download_dialog)
         self.mkdir_btn = btn("New Folder", QStyle.SP_FileDialogNewFolder, self.new_folder)
         self.delete_btn = btn("Delete", QStyle.SP_TrashIcon, self.delete_selected)
+        self.remote_btn = btn("Remote…", QStyle.SP_ComputerIcon, self.open_remote)
+        self.remote_win = None
         self.path_label = QLabel("")
         self.path_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
 
         action_bar = QHBoxLayout()
         for b in (self.up_btn, self.refresh_btn, self.upload_btn,
-                  self.download_btn, self.mkdir_btn, self.delete_btn):
+                  self.download_btn, self.mkdir_btn, self.delete_btn, self.remote_btn):
             action_bar.addWidget(b)
         action_bar.addSpacing(12)
         action_bar.addWidget(self.path_label, 1)
@@ -316,8 +321,10 @@ class MainWindow(QMainWindow):
         self.connect_btn.setText("Disconnect" if on else "Connect")
         self.host_edit.setEnabled(not on)
         self.pin_edit.setEnabled(not on)
-        for b in (self.up_btn, self.refresh_btn, self.upload_btn, self.mkdir_btn):
+        for b in (self.up_btn, self.refresh_btn, self.upload_btn, self.mkdir_btn, self.remote_btn):
             b.setEnabled(on)
+        if not on and getattr(self, "remote_win", None):
+            self.remote_win.close()
         self.path_label.setText(self.current_path if on else "Not connected")
         if on:
             self.keepalive.start()
@@ -717,6 +724,19 @@ class MainWindow(QMainWindow):
             QApplication.restoreOverrideCursor()
         if self.dev:
             self.after_change(self.current_path)
+
+    # ------------------------------------------------ remote
+
+    def open_remote(self):
+        if not self.dev:
+            return
+        if self.remote_win is None:
+            self.remote_win = RemoteWindow(self)
+        self.remote_win.show()
+        self.remote_win.raise_()
+        self.remote_win.activateWindow()
+        if self.remote_win.screen.image is None:
+            self.remote_win.refresh_screen()
 
     # ------------------------------------------------ shutdown
 

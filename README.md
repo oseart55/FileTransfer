@@ -14,8 +14,26 @@ Move files between a PC and an MC55A (or any Windows Mobile 6.x device with
   python mc55.py 192.168.1.50 1234 put report.txt "/Storage Card/"
   ```
 
+## Remote control (File Server 1.1+)
+
+**Remote…** in the PC app opens a window with four tabs:
+
+- **Screen:** the device's screen, live if you tick *Live*. Click the picture to
+  tap, use the buttons for soft keys, arrows and Enter, or type into the box to
+  send text.
+- **Programs:** what's running, with *End program* and *Run…*.
+- **Registry:** browse, edit, add and delete keys and values. Changes are
+  flushed to the device's registry file straight away.
+- **Device:** battery, memory, storage, screen size and LED count, plus a
+  *Test LED* control to find out which LED number is which light.
+
+The same things work from the command line, e.g. `mc55.py <ip> <pin> shot screen.bmp`,
+`ps`, `kill`, `run`, `tap`, `key`, `text`, `reg`, `regset`, `regdel`, `info`, `led`
+(see the top of `mc55.py`).
+
 It's meant for your own network: the connection isn't encrypted, and anyone
-with the PIN can read and change any file on the device. Close the app when
+with the PIN can read and change any file on the device, change its registry and
+control its screen. Close the app when
 you're done.
 
 ## Building and releasing
@@ -29,5 +47,6 @@ you're done.
 
 TCP port 5050, UTF-8 lines ending in `\n` (see the top of `Program.cs`):
 `AUTH <pin>`, `LIST <path>`, `GET <path>`, `PUT <size> <path>`, `DEL <path>`,
-`MKDIR <path>`, `PING`, `QUIT`. Replies are `OK ...` or `ERR <reason>`.
+`MKDIR <path>`, `PING`, `QUIT`, plus the remote commands described at the top
+of `Remote.cs`. Replies are `OK ...` or `ERR <reason>`.
 Uploads are written to `<name>.part` and only replace the file once complete.

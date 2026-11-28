@@ -31,7 +31,7 @@ namespace MC55FileServer
         }
     }
 
-    public class MainForm : Form
+    public partial class MainForm : Form
     {
         const int Port = 5050;
         const int BufferSize = 32768;
@@ -246,7 +246,7 @@ namespace MC55FileServer
                     else if (cmd == "MKDIR") DoMkdir(s, arg);
                     else if (cmd == "PING") Send(s, "OK");
                     else if (cmd == "QUIT") break;
-                    else Send(s, "ERR unknown command");
+                    else if (!DoRemote(s, cmd, arg)) Send(s, "ERR unknown command");
                 }
             }
             catch (Exception ex)

@@ -8,10 +8,25 @@ Usage examples (forward slashes are converted to device backslashes):
   python mc55.py 192.168.1.50 1234 put report.txt "/Storage Card/"
   python mc55.py 192.168.1.50 1234 rm "/Storage Card/old.txt"
   python mc55.py 192.168.1.50 1234 mkdir "/Storage Card/backup"
+
+Remote admin (File Server 1.1+):
+  python mc55.py 192.168.1.50 1234 info
+  python mc55.py 192.168.1.50 1234 ps
+  python mc55.py 192.168.1.50 1234 kill 0x2a3f0012
+  python mc55.py 192.168.1.50 1234 run "/Windows/pword.exe"
+  python mc55.py 192.168.1.50 1234 shot screen.bmp
+  python mc55.py 192.168.1.50 1234 tap 120 200
+  python mc55.py 192.168.1.50 1234 key enter        (or a number, or several keys)
+  python mc55.py 192.168.1.50 1234 text "hello"
+  python mc55.py 192.168.1.50 1234 reg "HKLM/Software/CeTls"
+  python mc55.py 192.168.1.50 1234 regset "HKLM/Software/CeTls" NoTls13 dword 1
+  python mc55.py 192.168.1.50 1234 regdel "HKLM/Software/CeTls" NoTls13
+  python mc55.py 192.168.1.50 1234 led 1 2          (LED 1: 0 off, 1 on, 2 blink)
 """
 import argparse
 import os
 import socket
+import struct
 import sys
 
 PORT = 5050
@@ -24,6 +39,67 @@ def dev_path(p):
     if not p.startswith("\\"):
         p = "\\" + p
     return p
+
+
+# Virtual-key codes for the "key" command (anything else: give the number).
+KEYS = {
+    "enter": 0x0D, "back": 0x08, "backspace": 0x08, "tab": 0x09, "esc": 0x1B,
+    "space": 0x20, "left": 0x25, "up": 0x26, "right": 0x27, "down": 0x28,
+    "softleft": 0x70, "softright": 0x71, "f1": 0x70, "f2": 0x71,
+    "home": 0x5B, "start": 0x5B, "talk": 0x72, "end": 0x73, "delete": 0x2E,
+}
+
+
+def key_code(name):
+    n = name.lower()
+    if n in KEYS:
+        return KEYS[n]
+    return int(n, 0)
+
+
+def reg_key(p):
+    """HKLM/Software/x -> HKLM\\Software\\x"""
+    return p.replace("/", "\\").strip("\\")
+
+
+def esc(t):
+    return t.replace("%", "%25").replace("\t", "%09").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def unesc(t):
+    return (t.replace("%0A", "\n").replace("%0a", "\n").replace("%0D", "\r").replace("%0d", "\r")
+             .replace("%09", "\t").replace("%25", "%"))
+
+
+def rle565_decode(data, width, height):
+    """Expand SHOT's rle565 data to raw little-endian RGB565 pixels."""
+    out = bytearray()
+    i, n = 0, len(data)
+    while i < n:
+        hdr = data[i] | data[i + 1] << 8
+        i += 2
+        if hdr & 0x8000:
+            out += data[i:i + 2] * (hdr & 0x7FFF)
+            i += 2
+        else:
+            out += data[i:i + 2 * hdr]
+            i += 2 * hdr
+    need = width * height * 2
+    if len(out) != need:
+        raise RuntimeError(f"bad screenshot data ({len(out)} of {need} bytes)")
+    return bytes(out)
+
+
+def bmp565(pixels, width, height):
+    """A top-down 16-bit BMP file for raw RGB565 pixels."""
+    stride = (width * 2 + 3) & ~3
+    rows = pixels if stride == width * 2 else b"".join(
+        pixels[y * width * 2:(y + 1) * width * 2].ljust(stride, b"\0") for y in range(height))
+    header_size = 14 + 40 + 12
+    file_header = struct.pack("<2sIHHI", b"BM", header_size + len(rows), 0, 0, header_size)
+    info = struct.pack("<IiiHHIIiiII", 40, width, -height, 1, 16, 3, len(rows), 2835, 2835, 0, 0)
+    masks = struct.pack("<III", 0xF800, 0x07E0, 0x001F)
+    return file_header + info + masks + rows
 
 
 def progress(done, total, label):
@@ -138,6 +214,85 @@ class Device:
                     on_progress(done, size)
         self._expect_ok()
 
+    # --- remote admin (File Server 1.1+) ---
+    def _lines(self, line):
+        count = int(self.command(line))
+        return [self._read_line() for _ in range(count)]
+
+    def info(self):
+        return self._lines("INFO")
+
+    def ps(self):
+        """[(pid, threads, exe)]"""
+        procs = []
+        for l in self._lines("PS"):
+            pid, threads, exe = l.split("\t", 2)
+            procs.append((int(pid), int(threads), exe))
+        return procs
+
+    def kill(self, pid):
+        self.command(f"KILL {pid}")
+
+    def run(self, path, args=""):
+        """Start a program (or open a document); returns its process id (0 if unknown)."""
+        return int(self.command(f"RUN {path}\t{args}" if args else f"RUN {path}") or 0)
+
+    def reg_list(self, key):
+        """([subkeys], [(type, name, value)]) - multi values are lists, binary is bytes."""
+        keys, values = [], []
+        for l in self._lines(f"REGLIST {key}"):
+            f = l.split("\t")
+            if f[0] == "K":
+                keys.append(unesc(f[1]))
+            else:
+                kind, name, text = f[1], unesc(f[2]), unesc(f[3])
+                if kind in ("dword", "qword"):
+                    value = int(text)
+                elif kind == "multi":
+                    value = text.split("\n") if text else []
+                elif kind == "binary":
+                    value = bytes.fromhex(text)
+                else:
+                    value = text
+                values.append((kind, name, value))
+        return keys, values
+
+    def reg_set(self, key, name, kind, value):
+        if kind == "multi" and not isinstance(value, str):
+            value = "\n".join(value)
+        elif kind == "binary" and isinstance(value, (bytes, bytearray)):
+            value = value.hex()
+        self.command(f"REGSET {key}\t{esc(name)}\t{kind}\t{esc(str(value))}")
+
+    def reg_delete(self, key, name):
+        self.command(f"REGDEL {key}\t{esc(name)}")
+
+    def reg_delete_key(self, key):
+        self.command(f"REGDELKEY {key}")
+
+    def shot(self):
+        """(width, height, raw RGB565 pixels) of the device screen."""
+        size, width, height, fmt = self.command("SHOT").split()
+        size, width, height = int(size), int(width), int(height)
+        data = self.rfile.read(size)
+        if len(data) != size:
+            raise ConnectionError("connection lost during screenshot")
+        if fmt != "rle565":
+            raise RuntimeError(f"unknown screenshot format {fmt}")
+        return width, height, rle565_decode(data, width, height)
+
+    def tap(self, x, y):
+        self.command(f"TAP {int(x)} {int(y)}")
+
+    def key(self, *codes):
+        self.command("KEY " + " ".join(str(c) for c in codes))
+
+    def text(self, t):
+        self.command(f"TEXT {t}")
+
+    def led(self, number, state):
+        self.command(f"LED {number} {state}")
+
 
 def main():
     ap = argparse.ArgumentParser(description="Transfer files to/from an MC55A over Wi-Fi.")
@@ -163,6 +318,49 @@ def main():
 
     p = sub.add_parser("mkdir", help="create a folder")
     p.add_argument("remote")
+
+    sub.add_parser("info", help="battery, memory, storage, screen, LEDs")
+    sub.add_parser("ps", help="list running programs")
+
+    p = sub.add_parser("kill", help="end a program (process id from ps)")
+    p.add_argument("pid")
+
+    p = sub.add_parser("run", help="start a program or open a document")
+    p.add_argument("remote")
+    p.add_argument("args", nargs="?", default="")
+
+    p = sub.add_parser("shot", help="save a screenshot")
+    p.add_argument("local", nargs="?", default="screen.bmp", help=".bmp, or .png if PySide6/Pillow is installed")
+
+    p = sub.add_parser("tap", help="tap the screen at x y (pixels)")
+    p.add_argument("x", type=int)
+    p.add_argument("y", type=int)
+
+    p = sub.add_parser("key", help="press keys: enter back tab esc up down left right softleft softright, or a number")
+    p.add_argument("keys", nargs="+")
+
+    p = sub.add_parser("text", help="type text into the focused window")
+    p.add_argument("text")
+
+    p = sub.add_parser("reg", help="list a registry key, e.g. HKLM/Software")
+    p.add_argument("key")
+
+    p = sub.add_parser("regset", help="set a registry value")
+    p.add_argument("key")
+    p.add_argument("name", help='value name ("" for the default value)')
+    p.add_argument("type", choices=["sz", "dword", "multi", "binary"])
+    p.add_argument("value", help="dword: number or 0x..; multi: items separated by ;; binary: hex")
+
+    p = sub.add_parser("regdel", help="delete a registry value")
+    p.add_argument("key")
+    p.add_argument("name")
+
+    p = sub.add_parser("regdelkey", help="delete a registry key and everything under it")
+    p.add_argument("key")
+
+    p = sub.add_parser("led", help="set an LED: 0 off, 1 on, 2 blink (info shows how many)")
+    p.add_argument("number", type=int)
+    p.add_argument("state", type=int, choices=[0, 1, 2])
 
     args = ap.parse_args()
 
@@ -200,10 +398,89 @@ def main():
             dev.command(f"MKDIR {dev_path(args.remote)}")
             print("Created")
 
+        elif args.cmd == "info":
+            print("\n".join(dev.info()))
+
+        elif args.cmd == "ps":
+            print(f"{'PID':>10}  {'Thr':>3}  Program")
+            for pid, threads, exe in sorted(dev.ps(), key=lambda p: p[2].lower()):
+                print(f"{pid:#010x}  {threads:>3}  {exe}")
+
+        elif args.cmd == "kill":
+            dev.kill(int(args.pid, 0))
+            print("Ended")
+
+        elif args.cmd == "run":
+            pid = dev.run(dev_path(args.remote), args.args)
+            print(f"Started (pid {pid:#010x})" if pid else "Started")
+
+        elif args.cmd == "shot":
+            w, h, pixels = dev.shot()
+            save_screenshot(args.local, w, h, pixels)
+            print(f"Saved {w}x{h} screenshot to {args.local}")
+
+        elif args.cmd == "tap":
+            dev.tap(args.x, args.y)
+
+        elif args.cmd == "key":
+            dev.key(*[key_code(k) for k in args.keys])
+
+        elif args.cmd == "text":
+            dev.text(args.text)
+
+        elif args.cmd == "reg":
+            keys, values = dev.reg_list(reg_key(args.key))
+            for k in keys:
+                print(f"[{k}]")
+            for kind, name, value in values:
+                if kind == "binary":
+                    value = value.hex(" ")
+                elif kind == "dword":
+                    value = f"{value} ({value:#x})"
+                elif kind == "multi":
+                    value = " ; ".join(value)
+                print(f"{name or '(Default)'} = {kind}: {value}")
+
+        elif args.cmd == "regset":
+            value = args.value.split(";") if args.type == "multi" else args.value
+            dev.reg_set(reg_key(args.key), args.name, args.type, value)
+            print("Set")
+
+        elif args.cmd == "regdel":
+            dev.reg_delete(reg_key(args.key), args.name)
+            print("Deleted")
+
+        elif args.cmd == "regdelkey":
+            dev.reg_delete_key(reg_key(args.key))
+            print("Deleted")
+
+        elif args.cmd == "led":
+            dev.led(args.number, args.state)
+
     except (OSError, RuntimeError, ConnectionError) as e:
         sys.exit(f"\nError: {e}")
     finally:
         dev.close()
+
+
+def save_screenshot(path, width, height, pixels):
+    if path.lower().endswith(".bmp"):
+        with open(path, "wb") as f:
+            f.write(bmp565(pixels, width, height))
+        return
+    try:
+        from PySide6.QtGui import QImage
+        img = QImage(pixels, width, height, width * 2, QImage.Format_RGB16)
+        if not img.save(path):
+            raise RuntimeError(f"couldn't save {path}")
+        return
+    except ImportError:
+        pass
+    try:
+        from PIL import Image
+        Image.frombytes("RGB", (width, height), pixels, "raw", "BGR;16").save(path)
+    except ImportError:
+        raise RuntimeError("saving that format needs PySide6 or Pillow; use a .bmp name instead")
 
 
 if __name__ == "__main__":
