@@ -16,6 +16,7 @@
     <DeployDirSuffix>FileServer</DeployDirSuffix>
     <TargetFrameworkVersion>v3.5</TargetFrameworkVersion>
     <NativePlatformName>Windows Mobile 6 Professional SDK</NativePlatformName>
+    <ApplicationIcon>FileServer.ico</ApplicationIcon>
     <FormFactorID>
     </FormFactorID>
   </PropertyGroup>
@@ -58,6 +59,9 @@
     <Compile Include="Remote.cs">
       <SubType>Form</SubType>
     </Compile>
+  </ItemGroup>
+  <ItemGroup>
+    <Content Include="FileServer.ico" />
   </ItemGroup>
   <Import Project="$(MSBuildBinPath)\Microsoft.CompactFramework.CSharp.targets" />
   <ProjectExtensions>
