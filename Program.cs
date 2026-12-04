@@ -247,6 +247,7 @@ namespace MC55FileServer
 
                 // TLS handshake before anything else; a PC that doesn't speak TLS
                 // (an old mc55.py) gets an alert and is dropped.
+                try { client.Client.Blocking = true; } catch { }   // FsTls expects a blocking socket
                 s = new TlsStream(client.Client);
                 bool authed = false;
 

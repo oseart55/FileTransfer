@@ -26,20 +26,35 @@
 #include <wolfssl/wolfcrypt/sha256.h>
 #include <wolfssl/wolfcrypt/error-crypt.h>
 #include <string.h>
+#include <stdlib.h>
 #include <stdio.h>
 
 #ifdef FSTLS_HOST_TEST
   #include <wchar.h>
   #include <stdlib.h>
+  #include <errno.h>
+  #include <sys/socket.h>
+  #include <sys/select.h>
   #define FSTLS_API
+  typedef int SOCKET;
+  #define SOCK_LAST_ERROR()  errno
+  #define SOCK_WOULDBLOCK(e) ((e) == EWOULDBLOCK || (e) == EAGAIN)
+  #define SOCK_INTR(e)       ((e) == EINTR)
 #else
+  #include <winsock2.h>
   #include <windows.h>
   #define FSTLS_API   /* exported by FsTls.def */
+  #define SOCK_LAST_ERROR()  WSAGetLastError()
+  #define SOCK_WOULDBLOCK(e) ((e) == WSAEWOULDBLOCK)
+  #define SOCK_INTR(e)       ((e) == WSAEINTR)
 #endif
 
 #define FSTLS_E_KEY      -1001   /* couldn't make or read the device key */
 #define FSTLS_E_SETUP    -1002   /* wolfSSL setup failed                 */
 #define FSTLS_E_NOINIT   -1003   /* FsTls_Init wasn't called / failed    */
+#define FSTLS_E_SOCKET   -20000  /* -20000 - n: socket error n (WSAGetLastError) */
+
+#define IO_WAIT_SECONDS  300     /* give up on a silent PC after 5 minutes, like File Server */
 
 static WOLFSSL_CTX* g_ctx;
 static unsigned char g_cert[1024], g_key[256];
@@ -133,6 +148,9 @@ static int make_key(void)
     return ret == 0 ? 0 : -1;
 }
 
+static int io_recv(WOLFSSL* ssl, char* buf, int sz, void* ctx);
+static int io_send(WOLFSSL* ssl, char* buf, int sz, void* ctx);
+
 FSTLS_API int FsTls_Init(const wchar_t* dir, char* fingerprint, int size)
 {
     wchar_t keyPath[300], certPath[300];
@@ -153,8 +171,18 @@ FSTLS_API int FsTls_Init(const wchar_t* dir, char* fingerprint, int size)
             return FSTLS_E_KEY;
     }
 
+#ifndef FSTLS_HOST_TEST
+    {
+        /* File Server's sockets come from .NET; start Winsock for this DLL too
+           (counted per caller, so this never disturbs .NET's own use). */
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+    }
+#endif
     g_ctx = wolfSSL_CTX_new(wolfTLSv1_3_server_method());
     if (!g_ctx) return FSTLS_E_SETUP;
+    wolfSSL_CTX_SetIORecv(g_ctx, io_recv);
+    wolfSSL_CTX_SetIOSend(g_ctx, io_send);
     if (wolfSSL_CTX_use_certificate_buffer(g_ctx, g_cert, g_certLen, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS ||
         wolfSSL_CTX_use_PrivateKey_buffer(g_ctx, g_key, g_keyLen, WOLFSSL_FILETYPE_ASN1) != WOLFSSL_SUCCESS) {
         wolfSSL_CTX_free(g_ctx);
@@ -178,53 +206,156 @@ FSTLS_API int FsTls_Init(const wchar_t* dir, char* fingerprint, int size)
 
 /* ---------------------------------------------------------- sessions */
 
+/* FsTls does its own socket I/O instead of wolfSSL's built-in one: it keeps
+   the real socket error (so a failure says *why*), and copes with a socket
+   the .NET Compact Framework left in non-blocking mode by waiting in select(). */
+typedef struct {
+    WOLFSSL* ssl;
+    SOCKET   sock;
+    int      sockErr;   /* last socket error, 0 if none */
+} Session;
+
+/* Waits until the socket can be read (or written); 0 = ready. */
+static int wait_socket(Session* s, int forWrite)
+{
+    fd_set set;
+    struct timeval tv;
+    int r;
+    FD_ZERO(&set);
+    FD_SET(s->sock, &set);
+    tv.tv_sec = IO_WAIT_SECONDS;
+    tv.tv_usec = 0;
+    r = select((int)s->sock + 1, forWrite ? NULL : &set, forWrite ? &set : NULL, NULL, &tv);
+    if (r > 0) return 0;
+#ifdef FSTLS_HOST_TEST
+    s->sockErr = r == 0 ? ETIMEDOUT : SOCK_LAST_ERROR();
+#else
+    s->sockErr = r == 0 ? WSAETIMEDOUT : SOCK_LAST_ERROR();
+#endif
+    return -1;
+}
+
+static int io_recv(WOLFSSL* ssl, char* buf, int sz, void* ctx)
+{
+    Session* s = (Session*)ctx;
+    int n, e;
+    (void)ssl;
+    for (;;) {
+        n = recv(s->sock, buf, sz, 0);
+        if (n > 0) return n;
+        if (n == 0) return WOLFSSL_CBIO_ERR_CONN_CLOSE;
+        e = SOCK_LAST_ERROR();
+        if (SOCK_INTR(e)) continue;
+        if (SOCK_WOULDBLOCK(e)) {
+            if (wait_socket(s, 0) == 0) continue;
+            return WOLFSSL_CBIO_ERR_GENERAL;
+        }
+        s->sockErr = e;
+        return WOLFSSL_CBIO_ERR_GENERAL;
+    }
+}
+
+static int io_send(WOLFSSL* ssl, char* buf, int sz, void* ctx)
+{
+    Session* s = (Session*)ctx;
+    int n, e;
+    (void)ssl;
+    for (;;) {
+        n = send(s->sock, buf, sz, 0);
+        if (n >= 0) return n;
+        e = SOCK_LAST_ERROR();
+        if (SOCK_INTR(e)) continue;
+        if (SOCK_WOULDBLOCK(e)) {
+            if (wait_socket(s, 1) == 0) continue;
+            return WOLFSSL_CBIO_ERR_GENERAL;
+        }
+        s->sockErr = e;
+        return WOLFSSL_CBIO_ERR_GENERAL;
+    }
+}
+
+/* wolfSSL's error, or the socket error behind it. */
+static int session_error(Session* s, int ret)
+{
+    int err = wolfSSL_get_error(s->ssl, ret);
+    if (s->sockErr) return FSTLS_E_SOCKET - s->sockErr;
+    return err < 0 ? err : -1;
+}
+
 FSTLS_API void* FsTls_Accept(int sock, int* error)
 {
-    WOLFSSL* ssl;
+    Session* s;
     int ret;
     if (error) *error = 0;
     if (!g_ctx) { if (error) *error = FSTLS_E_NOINIT; return NULL; }
-    ssl = wolfSSL_new(g_ctx);
-    if (!ssl) { if (error) *error = FSTLS_E_SETUP; return NULL; }
-    wolfSSL_set_fd(ssl, sock);
-    ret = wolfSSL_accept(ssl);
+    s = (Session*)calloc(1, sizeof(Session));
+    if (!s) { if (error) *error = FSTLS_E_SETUP; return NULL; }
+    s->sock = (SOCKET)sock;
+    s->ssl = wolfSSL_new(g_ctx);
+    if (!s->ssl) { free(s); if (error) *error = FSTLS_E_SETUP; return NULL; }
+    wolfSSL_SetIOReadCtx(s->ssl, s);
+    wolfSSL_SetIOWriteCtx(s->ssl, s);
+    ret = wolfSSL_accept(s->ssl);
     if (ret != WOLFSSL_SUCCESS) {
-        if (error) *error = wolfSSL_get_error(ssl, ret);
-        wolfSSL_free(ssl);
+        if (error) *error = session_error(s, ret);
+        wolfSSL_free(s->ssl);
+        free(s);
         return NULL;
     }
-    return ssl;
+    return s;
 }
 
 FSTLS_API int FsTls_Read(void* h, unsigned char* buf, int len)
 {
-    WOLFSSL* ssl = (WOLFSSL*)h;
+    Session* s = (Session*)h;
     int n, err;
-    if (!ssl) return FSTLS_E_NOINIT;
-    n = wolfSSL_read(ssl, buf, len);
+    if (!s) return FSTLS_E_NOINIT;
+    n = wolfSSL_read(s->ssl, buf, len);
     if (n > 0) return n;
-    err = wolfSSL_get_error(ssl, n);
-    if (err == WOLFSSL_ERROR_ZERO_RETURN || n == 0) return 0;     /* the PC closed */
-    return err < 0 ? err : -1;
+    err = wolfSSL_get_error(s->ssl, n);
+    if (err == WOLFSSL_ERROR_ZERO_RETURN) return 0;            /* close_notify from the PC */
+    if (!s->sockErr && (n == 0 || err == SOCKET_PEER_CLOSED_E)) return 0;  /* the PC just closed */
+    return session_error(s, n);
 }
 
 FSTLS_API int FsTls_Write(void* h, const unsigned char* buf, int len)
 {
-    WOLFSSL* ssl = (WOLFSSL*)h;
+    Session* s = (Session*)h;
     int n;
-    if (!ssl) return FSTLS_E_NOINIT;
-    n = wolfSSL_write(ssl, buf, len);
+    if (!s) return FSTLS_E_NOINIT;
+    n = wolfSSL_write(s->ssl, buf, len);
     if (n == len) return n;
-    n = wolfSSL_get_error(ssl, n);
-    return n < 0 ? n : -1;
+    return session_error(s, n);
 }
 
 FSTLS_API void FsTls_Free(void* h)
 {
-    WOLFSSL* ssl = (WOLFSSL*)h;
-    if (!ssl) return;
-    wolfSSL_shutdown(ssl);
-    wolfSSL_free(ssl);
+    Session* s = (Session*)h;
+    if (!s) return;
+    if (!s->sockErr) wolfSSL_shutdown(s->ssl);
+    wolfSSL_free(s->ssl);
+    free(s);
+}
+
+static const char* socket_error_name(int e)
+{
+#ifdef FSTLS_HOST_TEST
+    (void)e;
+    return "";
+#else
+    switch (e) {
+    case WSANOTINITIALISED: return "Winsock not started";
+    case WSAENOTSOCK:       return "not a socket";
+    case WSAECONNRESET:     return "connection reset by the PC";
+    case WSAECONNABORTED:   return "connection aborted";
+    case WSAETIMEDOUT:      return "timed out";
+    case WSAESHUTDOWN:      return "socket shut down";
+    case WSAENOTCONN:       return "not connected";
+    case WSAENETDOWN:       return "network down";
+    case WSAEINVAL:         return "invalid argument";
+    default:                return "";
+    }
+#endif
 }
 
 FSTLS_API int FsTls_ErrorText(int error, char* buf, int size)
@@ -236,6 +367,12 @@ FSTLS_API int FsTls_ErrorText(int error, char* buf, int size)
     case FSTLS_E_SETUP:  t = "TLS setup failed"; break;
     case FSTLS_E_NOINIT: t = "TLS isn't set up"; break;
     default:
+        if (error <= FSTLS_E_SOCKET) {
+            int e = FSTLS_E_SOCKET - error;
+            const char* name = socket_error_name(e);
+            sprintf(buf, size > 80 ? "socket error %d%s%s" : "socket error %d", e, *name ? ": " : "", name);
+            return (int)strlen(buf);
+        }
         wolfSSL_ERR_error_string_n((unsigned long)error, buf, (unsigned long)size);
         return (int)strlen(buf);
     }

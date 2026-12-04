@@ -29,6 +29,8 @@ cat > server.c <<'C'
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <unistd.h>
+#include <fcntl.h>
+#include <stdlib.h>
 int FsTls_Init(const wchar_t*, char*, int); void* FsTls_Accept(int, int*);
 int FsTls_Read(void*, unsigned char*, int); int FsTls_Write(void*, const unsigned char*, int);
 void FsTls_Free(void*); int FsTls_ErrorText(int, char*, int);
@@ -41,7 +43,9 @@ int main(int argc, char** argv){
   struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_port=htons(5051); a.sin_addr.s_addr=htonl(0x7f000001);
   bind(ls,(void*)&a,sizeof a); listen(ls,1); printf("READY\n"); fflush(stdout);
   while(conns--){
-    int s=accept(ls,0,0), err; void* h=FsTls_Accept(s,&err);
+    int s=accept(ls,0,0), err;
+    if(getenv("NONBLOCK")) fcntl(s,F_SETFL,fcntl(s,F_GETFL)|O_NONBLOCK);  /* as .NET CF may leave it */
+    void* h=FsTls_Accept(s,&err);
     if(!h){ FsTls_ErrorText(err,t,sizeof t); printf("accept failed %d %s\n",err,t); fflush(stdout); close(s); continue; }
     unsigned char buf[16384]; int n; long total=0;
     if(argc>3){ /* File Server's line protocol, just enough for mc55.Device: AUTH 1234, PING, QUIT */
@@ -64,7 +68,7 @@ int main(int argc, char** argv){
 C
 gcc -O1 -w -DFSTLS_HOST_TEST -DWOLFSSL_USER_SETTINGS -I. -I"$W" -o server server.c "$HERE/FsTls.c" seed.c *.o -lm -lpthread
 mkdir -p keydir
-./server keydir 3 > server.log 2>&1 &
+NONBLOCK=1 ./server keydir 3 > server.log 2>&1 &  # non-blocking socket: FsTls must wait, not fail
 sleep 1
 python3 - "$T" <<'PY'
 import socket, ssl, hashlib, os, sys, time
