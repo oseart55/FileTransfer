@@ -1,0 +1,8 @@
+LIBRARY FsTls
+EXPORTS
+	FsTls_Init
+	FsTls_Accept
+	FsTls_Read
+	FsTls_Write
+	FsTls_Free
+	FsTls_ErrorText

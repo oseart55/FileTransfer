@@ -11,6 +11,7 @@ cd /d "%~dp0"
 
 set REPO=oseart55/FileTransfer
 set EXE=bin\Release\FileServer.exe
+set DLL=bin\Release\FsTls.dll
 set NOTES=%~1
 if "%NOTES%"=="" set NOTES=File Server update
 
@@ -22,6 +23,7 @@ if "%FULLVER%"=="" (echo Could not read AssemblyVersion from Properties\Assembly
 for /f "tokens=1-3 delims=." %%a in ("%FULLVER%") do set TAG=v%%a.%%b.%%c
 
 if not exist "%EXE%" (echo Missing %EXE% - build Release first. & exit /b 1)
+if not exist "%DLL%" (echo Missing %DLL% - build the whole solution ^(FsTls too^) in Release first. & exit /b 1)
 
 rem Make sure the exe really is this version (i.e. Release was rebuilt after the bump).
 set EXEVER=
@@ -60,13 +62,13 @@ if not errorlevel 1 (
 echo.
 echo   Repository : %REPO%
 echo   Version    : %FULLVER%  (tag %TAG%)
-echo   Files      : FileServer.exe
+echo   Files      : FileServer.exe, FsTls.dll
 echo   Notes      : %NOTES%
 echo.
 choice /m "Publish %TAG%"
 if errorlevel 2 exit /b 1
 
-gh release create %TAG% "%EXE%" --repo %REPO% --title %TAG% --notes "%NOTES%"
+gh release create %TAG% "%EXE%" "%DLL%" --repo %REPO% --title %TAG% --notes "%NOTES%"
 if errorlevel 1 (echo. & echo Release failed. & exit /b 1)
 echo.
 echo Published %TAG%. On the device: App Store - Refresh - File Server.

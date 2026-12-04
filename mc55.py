@@ -22,10 +22,21 @@ Remote admin (File Server 1.1+):
   python mc55.py 192.168.1.50 1234 regset "HKLM/Software/CeTls" NoTls13 dword 1
   python mc55.py 192.168.1.50 1234 regdel "HKLM/Software/CeTls" NoTls13
   python mc55.py 192.168.1.50 1234 led 1 2          (LED 1: 0 off, 1 on, 2 blink)
+
+Encryption (File Server 1.2+): the connection is TLS 1.3, and the device proves
+who it is with its own key. The first time you connect to a device you're shown
+its key fingerprint: compare it with the "Key:" line on the device screen. After
+that it's remembered (in ~/.mc55_known_devices.json) and a device whose key
+doesn't match is refused, so nobody on the network can pretend to be it and
+collect your PIN. If you reinstalled File Server (new key), forget the old one:
+  python mc55.py --forget 192.168.1.50
 """
 import argparse
+import hashlib
+import json
 import os
 import socket
+import ssl
 import struct
 import sys
 
@@ -111,11 +122,116 @@ def progress(done, total, label):
     sys.stdout.flush()
 
 
+KNOWN_DEVICES = os.path.join(os.path.expanduser("~"), ".mc55_known_devices.json")
+
+
+class KeyRejected(RuntimeError):
+    """The device's key wasn't confirmed, or doesn't match the one remembered."""
+
+
+def short_fingerprint(fp):
+    """First 16 hex digits in groups of four, as File Server shows them: 4F2A-91C7-0B3E-55D1."""
+    return "-".join(fp[i:i + 4] for i in range(0, 16, 4))
+
+
+def _load_known():
+    try:
+        with open(KNOWN_DEVICES, encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            data.setdefault("keys", {})
+            data.setdefault("hosts", {})
+            return data
+    except (OSError, ValueError):
+        pass
+    return {"keys": {}, "hosts": {}}
+
+
+def _save_known(data):
+    tmp = KNOWN_DEVICES + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2)
+    os.replace(tmp, KNOWN_DEVICES)
+
+
+def forget_device(host):
+    """Forget the key remembered for host. Returns True if there was one."""
+    data = _load_known()
+    fp = data["hosts"].pop(host, None)
+    if fp is None:
+        return False
+    data["keys"].pop(fp, None)
+    for h in [h for h, f in data["hosts"].items() if f == fp]:
+        del data["hosts"][h]
+    _save_known(data)
+    return True
+
+
+def check_key(host, fp, confirm):
+    """Trust on first use. A key seen before is accepted on any address (DHCP moves
+    devices around). A new key needs confirm(host, short, full, old_short) to say
+    yes; old_short is set when this address belonged to a different key before."""
+    data = _load_known()
+    if fp in data["keys"]:
+        if data["hosts"].get(host) != fp:
+            data["hosts"][host] = fp
+            _save_known(data)
+        return
+    old = data["hosts"].get(host)
+    old_short = short_fingerprint(old) if old else None
+    if confirm is None or not confirm(host, short_fingerprint(fp), fp, old_short):
+        if old_short:
+            raise KeyRejected(
+                f"{host} has a different key ({short_fingerprint(fp)}) from the one remembered ({old_short}). "
+                "If you reinstalled File Server, forget the old key and connect again; "
+                "otherwise something on the network may be pretending to be the device.")
+        raise KeyRejected(f"the device key {short_fingerprint(fp)} wasn't confirmed")
+    if old:
+        data["keys"].pop(old, None)
+    data["keys"][fp] = {"host": host}
+    data["hosts"][host] = fp
+    _save_known(data)
+
+
+def cli_confirm(host, short, full, old_short):
+    """Asks on the terminal (refuses if there's no terminal to ask on)."""
+    if not sys.stdin.isatty():
+        return False
+    print()
+    if old_short:
+        print(f"WARNING: {host} used to have the key {old_short}, but now shows {short}.")
+        print("That's expected only if File Server was reinstalled. Otherwise, don't connect.")
+    else:
+        print(f"First connection to {host}.")
+    print(f"  Device key: {short}")
+    print(f"  (full SHA-256: {full})")
+    answer = input("Does this match the Key: line on the device screen? [y/N] ")
+    return answer.strip().lower() in ("y", "yes")
+
+
 class Device:
-    def __init__(self, host, pin, port=PORT):
-        self.sock = socket.create_connection((host, port), timeout=30)
+    def __init__(self, host, pin, port=PORT, confirm=cli_confirm):
+        """confirm(host, short, full, old_short) -> bool is asked about a key the PC
+        hasn't seen before; the PIN is only sent once the key is trusted."""
+        raw = socket.create_connection((host, port), timeout=30)
+        try:
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_3
+            # The device's certificate is self-signed: it's checked by its fingerprint below.
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            self.sock = ctx.wrap_socket(raw)
+        except ssl.SSLError as e:
+            raw.close()
+            raise ConnectionError(f"encrypted connection failed ({e.reason or e}). "
+                                  "The device needs File Server 1.2 or later.") from None
+        except BaseException:
+            raw.close()
+            raise
         self.rfile = self.sock.makefile("rb")
         try:
+            self.fingerprint = hashlib.sha256(self.sock.getpeercert(binary_form=True)).hexdigest().upper()
+            check_key(host, self.fingerprint, confirm)
             self.command(f"AUTH {pin}")
         except BaseException:
             self.abort()  # wrong PIN or no answer: don't leak the socket
@@ -296,6 +412,10 @@ class Device:
 
 def main():
     ap = argparse.ArgumentParser(description="Transfer files to/from an MC55A over Wi-Fi.")
+    if len(sys.argv) == 3 and sys.argv[1] == "--forget":
+        print("Forgot the key for " + sys.argv[2] if forget_device(sys.argv[2])
+              else "No key remembered for " + sys.argv[2])
+        return
     ap.add_argument("host", help="device IP address (shown on the device screen)")
     ap.add_argument("pin", help="PIN shown on the device screen")
     ap.add_argument("--port", type=int, default=PORT)

@@ -59,11 +59,16 @@
     <Compile Include="Remote.cs">
       <SubType>Form</SubType>
     </Compile>
+    <Compile Include="TlsStream.cs" />
   </ItemGroup>
   <ItemGroup>
     <Content Include="FileServer.ico" />
   </ItemGroup>
   <Import Project="$(MSBuildBinPath)\Microsoft.CompactFramework.CSharp.targets" />
+  <!-- Put FsTls.dll (built by the FsTls project in this solution, always its Release build) next to FileServer.exe. -->
+  <PropertyGroup>
+    <PostBuildEvent>copy /Y "$(ProjectDir)FsTls\Windows Mobile 6 Professional SDK (ARMV4I)\Release\FsTls.dll" "$(TargetDir)"</PostBuildEvent>
+  </PropertyGroup>
   <ProjectExtensions>
     <VisualStudio>
       <FlavorProperties GUID="{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}">

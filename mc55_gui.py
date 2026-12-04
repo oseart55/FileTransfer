@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
     QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from mc55 import PORT, Device
+from mc55 import PORT, Device, KeyRejected
 from mc55_remote import RemoteWindow
 
 PATH_ROLE = Qt.UserRole
@@ -279,7 +279,11 @@ class MainWindow(QMainWindow):
             return
         QApplication.setOverrideCursor(Qt.WaitCursor)
         try:
-            self.dev = Device(host, pin, PORT)
+            self.dev = Device(host, pin, PORT, confirm=self.confirm_key)
+        except KeyRejected as e:
+            QApplication.restoreOverrideCursor()
+            QMessageBox.warning(self, "Connect", f"Not connected to {host}:\n{e}")
+            return
         except (OSError, RuntimeError) as e:
             QApplication.restoreOverrideCursor()
             QMessageBox.warning(self, "Connect", f"Could not connect to {host}:\n{e}")
@@ -290,6 +294,35 @@ class MainWindow(QMainWindow):
         self.set_connected(True)
         self.statusBar().showMessage(f"Connected to {host}", 4000)
         self.populate_root()
+
+    def confirm_key(self, host, short, full, old_short):
+        """Asked the first time the PC meets a device key (see mc55.check_key)."""
+        busy = QApplication.overrideCursor() is not None
+        if busy:
+            QApplication.restoreOverrideCursor()
+        try:
+            box = QMessageBox(self)
+            box.setWindowTitle("Device key")
+            if old_short:
+                box.setIcon(QMessageBox.Warning)
+                box.setText(f"The key of {host} has changed.\n\n"
+                            f"Remembered:  {old_short}\nNow:  {short}\n\n"
+                            "That's expected only if File Server was reinstalled on the device. "
+                            "Otherwise something on the network may be pretending to be it; don't connect.")
+                yes = box.addButton("Trust the new key", QMessageBox.AcceptRole)
+            else:
+                box.setIcon(QMessageBox.Question)
+                box.setText(f"First connection to {host}.\n\nDevice key:  {short}\n\n"
+                            "Does this match the Key: line on the device screen?")
+                yes = box.addButton("It matches", QMessageBox.AcceptRole)
+            box.setInformativeText(f"SHA-256: {full}")
+            no = box.addButton("Cancel", QMessageBox.RejectRole)
+            box.setDefaultButton(no)
+            box.exec()
+            return box.clickedButton() is yes
+        finally:
+            if busy:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
 
     def disconnect_device(self):
         if self.dev:
@@ -307,7 +340,7 @@ class MainWindow(QMainWindow):
         if self.dev:
             self.dev.abort()
         try:
-            self.dev = Device(self.host, self.pin, PORT)
+            self.dev = Device(self.host, self.pin, PORT, confirm=self.confirm_key)
             return True
         except (OSError, RuntimeError) as e:
             self.dev = None

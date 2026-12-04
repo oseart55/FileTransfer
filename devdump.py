@@ -84,7 +84,10 @@ def main():
     dest = sys.argv[3] if len(sys.argv) > 3 else os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                                "DeviceDump")
     os.makedirs(dest, exist_ok=True)
-    dev = Device(host, pin)
+    try:
+        dev = Device(host, pin)  # asks you to check the device key the first time (File Server 1.2+)
+    except (OSError, RuntimeError) as e:
+        sys.exit(f"Could not connect: {e}")
     started = time.time()
     try:
         print("Device info...")

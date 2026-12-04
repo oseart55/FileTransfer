@@ -2,6 +2,11 @@
 Microsoft Visual Studio Solution File, Format Version 10.00
 # Visual Studio 2008
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "FileServer", "FileServer.csproj", "{35786A90-8FDC-4DF9-96E8-BD39E63237AE}"
+	ProjectSection(ProjectDependencies) = postProject
+		{8B4067AC-B478-4501-9AB8-B7250C8E5640} = {8B4067AC-B478-4501-9AB8-B7250C8E5640}
+	EndProjectSection
+EndProject
+Project("{8BC9CEB8-8B4A-11D0-8D11-00A0C91BC942}") = "FsTls", "FsTls\FsTls.vcproj", "{8B4067AC-B478-4501-9AB8-B7250C8E5640}"
 EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
@@ -15,6 +20,10 @@ Global
 		{35786A90-8FDC-4DF9-96E8-BD39E63237AE}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{35786A90-8FDC-4DF9-96E8-BD39E63237AE}.Release|Any CPU.Build.0 = Release|Any CPU
 		{35786A90-8FDC-4DF9-96E8-BD39E63237AE}.Release|Any CPU.Deploy.0 = Release|Any CPU
+		{8B4067AC-B478-4501-9AB8-B7250C8E5640}.Debug|Any CPU.ActiveCfg = Release|Windows Mobile 6 Professional SDK (ARMV4I)
+		{8B4067AC-B478-4501-9AB8-B7250C8E5640}.Debug|Any CPU.Build.0 = Release|Windows Mobile 6 Professional SDK (ARMV4I)
+		{8B4067AC-B478-4501-9AB8-B7250C8E5640}.Release|Any CPU.ActiveCfg = Release|Windows Mobile 6 Professional SDK (ARMV4I)
+		{8B4067AC-B478-4501-9AB8-B7250C8E5640}.Release|Any CPU.Build.0 = Release|Windows Mobile 6 Professional SDK (ARMV4I)
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

@@ -1,7 +1,7 @@
-// MC55FileServer - simple Wi-Fi file server for Windows Mobile / Embedded Handheld
+﻿// MC55FileServer - simple Wi-Fi file server for Windows Mobile / Embedded Handheld
 // Target: .NET Compact Framework 3.5 (Visual Studio 2008 Smart Device project)
 //
-// Protocol (TCP port 5050, UTF-8 text lines ending in \n):
+// Protocol (TLS 1.3 on TCP port 5050 - see TlsStream.cs - then UTF-8 text lines ending in \n):
 //   AUTH <pin>            -> OK | ERR            (must be first command)
 //   LIST <path>           -> OK <count>, then <count> lines: "D 0 <name>" or "F <size> <name>"
 //   GET <path>            -> OK <size>, then <size> raw bytes
@@ -45,6 +45,8 @@ namespace MC55FileServer
         Thread serverThread;
         volatile bool running;
         string pin;
+        string keyFingerprint;   // null: TLS couldn't start, so the server stays closed
+        string tlsError;
 
         Label infoLabel;
         TextBox logBox;
@@ -80,10 +82,27 @@ namespace MC55FileServer
             keepAwakeTimer.Enabled = true;
 
             pin = new Random().Next(1000, 10000).ToString();
-            infoLabel.Text = "IP: " + GetLocalIPs() + "\r\nPort: " + Port + "\r\nPIN: " + pin;
+
+            // Every connection is TLS 1.3 with the device's own key (made on first run,
+            // kept in the app folder). The PC checks the key's fingerprint against the
+            // one shown here the first time it connects, and remembers it after that.
+            try { keyFingerprint = FsTls.Init(AppFolder()); }
+            catch (Exception ex) { tlsError = ErrorText(ex); }
+
+            if (keyFingerprint != null)
+                infoLabel.Text = "IP: " + GetLocalIPs() + "\r\nPort: " + Port + "\r\nPIN: " + pin +
+                    "\r\nKey: " + FsTls.Short(keyFingerprint);
+            else
+                infoLabel.Text = "Encryption failed to start, so the server is closed.\r\n" +
+                    "Reinstall File Server (FsTls.dll is needed).";
             LayoutControls();
 
             running = true;
+            if (keyFingerprint == null)
+            {
+                Log("Encryption error: " + tlsError);
+                return;
+            }
             serverThread = new Thread(new ThreadStart(ServerLoop));
             serverThread.IsBackground = true;
             serverThread.Start();
@@ -137,6 +156,13 @@ namespace MC55FileServer
             keepAwakeTimer.Enabled = false;
             try { if (listener != null) listener.Stop(); } catch { }
             base.OnClosing(e);
+        }
+
+        static string AppFolder()
+        {
+            string exe = System.Reflection.Assembly.GetExecutingAssembly().GetName().CodeBase;
+            if (exe.StartsWith("file:///")) exe = exe.Substring(8).Replace('/', '\\');
+            return Path.GetDirectoryName(exe);
         }
 
         static string GetLocalIPs()
@@ -199,6 +225,7 @@ namespace MC55FileServer
         void HandleClient(TcpClient client)
         {
             Log("Client connected");
+            Stream s = null;
             try
             {
                 // Drop clients that go silent for 5 minutes (e.g. PC lost Wi-Fi),
@@ -218,7 +245,9 @@ namespace MC55FileServer
                 }
                 catch { }
 
-                NetworkStream s = client.GetStream();
+                // TLS handshake before anything else; a PC that doesn't speak TLS
+                // (an old mc55.py) gets an alert and is dropped.
+                s = new TlsStream(client.Client);
                 bool authed = false;
 
                 while (running)
@@ -255,6 +284,7 @@ namespace MC55FileServer
             }
             finally
             {
+                try { if (s != null) s.Close(); } catch { }
                 try { client.Close(); } catch { }
                 Log("Client disconnected");
             }
