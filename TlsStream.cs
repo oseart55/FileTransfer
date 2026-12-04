@@ -1,13 +1,14 @@
 ﻿// TlsStream.cs - File Server's encrypted connection (TLS 1.3 through FsTls.dll).
 //
-// FsTls.dll (built from FsTls\, wolfSSL inside) does the TLS work; this wraps a
-// session in a Stream so the command code reads and writes it like the old
-// NetworkStream. There is no plaintext fallback: if TLS can't start, File
+// FsTls.dll (built from FsTls\, wolfSSL inside) does the network and TLS work:
+// it listens on the port and accepts PCs with its own Winsock sockets (the
+// Compact Framework's Socket.Handle isn't a Winsock socket, so .NET sockets
+// can't be handed to it). This wraps a session in a Stream so the command code
+// reads and writes it like the old NetworkStream. There is no plaintext fallback: if TLS can't start, File
 // Server doesn't accept connections at all.
 
 using System;
 using System.IO;
-using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 
@@ -18,7 +19,11 @@ namespace MC55FileServer
         [DllImport("FsTls.dll")]
         static extern int FsTls_Init(string dir, byte[] fingerprint, int size);
         [DllImport("FsTls.dll")]
-        public static extern IntPtr FsTls_Accept(int sock, out int error);
+        static extern int FsTls_Listen(int port);
+        [DllImport("FsTls.dll")]
+        public static extern IntPtr FsTls_Accept(out int error);
+        [DllImport("FsTls.dll")]
+        static extern void FsTls_Stop();
         [DllImport("FsTls.dll")]
         public static extern int FsTls_Read(IntPtr h, byte[] buf, int len);
         [DllImport("FsTls.dll")]
@@ -38,6 +43,34 @@ namespace MC55FileServer
             int r = FsTls_Init(dir, fp, fp.Length);
             if (r != 0) throw new IOException(ErrorText(r));
             return CString(fp);
+        }
+
+        const int ListenErrorBase = -40000;
+
+        public static void Listen(int port)
+        {
+            int r = FsTls_Listen(port);
+            if (r != 0) throw new IOException(ErrorText(r));
+        }
+
+        public static void Stop()
+        {
+            try { FsTls_Stop(); } catch { }
+        }
+
+        /// <summary>
+        /// Waits for the next PC and runs the TLS handshake. Returns null if just that
+        /// connection failed (error says why); throws if listening itself failed.
+        /// </summary>
+        public static TlsStream Accept(out string error)
+        {
+            int code;
+            IntPtr h = FsTls_Accept(out code);
+            error = null;
+            if (h != IntPtr.Zero) return new TlsStream(h);
+            if (code <= ListenErrorBase) throw new IOException(ErrorText(code));
+            error = ErrorText(code);
+            return null;
         }
 
         public static string ErrorText(int error)
@@ -69,7 +102,7 @@ namespace MC55FileServer
         }
     }
 
-    /// <summary>A TLS session on an accepted socket. Closing it doesn't close the socket.</summary>
+    /// <summary>A TLS session with one PC. Closing it closes the connection.</summary>
     class TlsStream : Stream
     {
         IntPtr h;
@@ -77,12 +110,9 @@ namespace MC55FileServer
         int inPos, inLen;
         byte[] outBuf = new byte[0];
 
-        /// <summary>Runs the TLS handshake on the client's socket; throws if it fails.</summary>
-        public TlsStream(Socket socket)
+        internal TlsStream(IntPtr session)
         {
-            int error;
-            h = FsTls.FsTls_Accept(socket.Handle.ToInt32(), out error);
-            if (h == IntPtr.Zero) throw new IOException("TLS handshake failed: " + FsTls.ErrorText(error));
+            h = session;
         }
 
         public override int Read(byte[] buffer, int offset, int count)

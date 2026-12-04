@@ -31,7 +31,7 @@ cat > server.c <<'C'
 #include <unistd.h>
 #include <fcntl.h>
 #include <stdlib.h>
-int FsTls_Init(const wchar_t*, char*, int); void* FsTls_Accept(int, int*);
+int FsTls_Init(const wchar_t*, char*, int); int FsTls_Listen(int); void* FsTls_Accept(int*); void FsTls_Stop(void);
 int FsTls_Read(void*, unsigned char*, int); int FsTls_Write(void*, const unsigned char*, int);
 void FsTls_Free(void*); int FsTls_ErrorText(int, char*, int);
 int main(int argc, char** argv){
@@ -39,14 +39,14 @@ int main(int argc, char** argv){
   wchar_t dir[256]; mbstowcs(dir, argv[1], 256);
   int r=FsTls_Init(dir, fp, sizeof fp); if(r){ FsTls_ErrorText(r,t,sizeof t); printf("init %d %s\n",r,t); return 1; }
   printf("FP %s\n", fp); fflush(stdout);
-  int ls=socket(AF_INET,SOCK_STREAM,0); setsockopt(ls,SOL_SOCKET,SO_REUSEADDR,&one,sizeof one);
-  struct sockaddr_in a={0}; a.sin_family=AF_INET; a.sin_port=htons(5051); a.sin_addr.s_addr=htonl(0x7f000001);
-  bind(ls,(void*)&a,sizeof a); listen(ls,1); printf("READY\n"); fflush(stdout);
+  (void)one;
+  r=FsTls_Listen(5051); if(r){ FsTls_ErrorText(r,t,sizeof t); printf("listen %d %s\n",r,t); return 1; }
+  r=FsTls_Listen(5051); if(r){ printf("second listen call failed\n"); return 1; }
+  printf("READY\n"); fflush(stdout);
   while(conns--){
-    int s=accept(ls,0,0), err;
-    if(getenv("NONBLOCK")) fcntl(s,F_SETFL,fcntl(s,F_GETFL)|O_NONBLOCK);  /* as .NET CF may leave it */
-    void* h=FsTls_Accept(s,&err);
-    if(!h){ FsTls_ErrorText(err,t,sizeof t); printf("accept failed %d %s\n",err,t); fflush(stdout); close(s); continue; }
+    int err;
+    void* h=FsTls_Accept(&err);
+    if(!h){ FsTls_ErrorText(err,t,sizeof t); printf("accept failed %d %s\n",err,t); fflush(stdout); continue; }
     unsigned char buf[16384]; int n; long total=0;
     if(argc>3){ /* File Server's line protocol, just enough for mc55.Device: AUTH 1234, PING, QUIT */
       char line[256]; int len=0; unsigned char c;
@@ -58,17 +58,19 @@ int main(int argc, char** argv){
         FsTls_Write(h,(const unsigned char*)reply,(int)strlen(reply));
         printf("line: %s\n", line); fflush(stdout);
       }
-      FsTls_Free(h); close(s); continue;
+      FsTls_Free(h); continue;
     }
     while((n=FsTls_Read(h,buf,sizeof buf))>0){ total+=n; if(FsTls_Write(h,buf,n)!=n){ printf("write failed\n"); break; } }
     printf("conn done: %ld bytes, last %d\n", total, n); fflush(stdout);
-    FsTls_Free(h); close(s);
+    FsTls_Free(h);
   }
+  FsTls_Stop();
+  { int err; void* h=FsTls_Accept(&err); FsTls_ErrorText(err,t,sizeof t); printf("after stop: %s, %s\n", h?"accepted (bad)":"no accept", t); }
   return 0; }
 C
 gcc -O1 -w -DFSTLS_HOST_TEST -DWOLFSSL_USER_SETTINGS -I. -I"$W" -o server server.c "$HERE/FsTls.c" seed.c *.o -lm -lpthread
 mkdir -p keydir
-NONBLOCK=1 ./server keydir 3 > server.log 2>&1 &  # non-blocking socket: FsTls must wait, not fail
+./server keydir 3 > server.log 2>&1 &
 sleep 1
 python3 - "$T" <<'PY'
 import socket, ssl, hashlib, os, sys, time

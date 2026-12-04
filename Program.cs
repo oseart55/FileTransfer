@@ -41,7 +41,6 @@ namespace MC55FileServer
 
         delegate void LogDelegate(string msg);
 
-        TcpListener listener;
         Thread serverThread;
         volatile bool running;
         string pin;
@@ -154,7 +153,7 @@ namespace MC55FileServer
         {
             running = false;
             keepAwakeTimer.Enabled = false;
-            try { if (listener != null) listener.Stop(); } catch { }
+            if (keyFingerprint != null) FsTls.Stop();
             base.OnClosing(e);
         }
 
@@ -207,13 +206,20 @@ namespace MC55FileServer
         {
             try
             {
-                listener = new TcpListener(IPAddress.Any, Port);
-                listener.Start();
-                Log("Listening on port " + Port);
+                // FsTls listens and accepts itself: .NET's sockets can't be handed to it.
+                FsTls.Listen(Port);
+                Log("Listening on port " + Port + " (encrypted)");
                 while (running)
                 {
-                    TcpClient client = listener.AcceptTcpClient();
-                    HandleClient(client); // one client at a time keeps things simple
+                    string error;
+                    TlsStream s = FsTls.Accept(out error);
+                    if (!running) { if (s != null) s.Close(); break; }
+                    if (s == null)
+                    {
+                        Log("Connection refused: TLS handshake failed: " + error);
+                        continue;
+                    }
+                    HandleClient(s); // one client at a time keeps things simple
                 }
             }
             catch (Exception ex)
@@ -222,33 +228,12 @@ namespace MC55FileServer
             }
         }
 
-        void HandleClient(TcpClient client)
+        void HandleClient(Stream s)
         {
+            // Timeouts for silent or stalled PCs are set by FsTls on the socket.
             Log("Client connected");
-            Stream s = null;
             try
             {
-                // Drop clients that go silent for 5 minutes (e.g. PC lost Wi-Fi),
-                // otherwise this single-client server would never accept again.
-                try
-                {
-                    client.Client.SetSocketOption(SocketOptionLevel.Socket,
-                        SocketOptionName.ReceiveTimeout, 300000);
-                }
-                catch { }
-                // ...and ones that stop reading mid-download, or a stalled Write
-                // would block this thread (and every later client) forever.
-                try
-                {
-                    client.Client.SetSocketOption(SocketOptionLevel.Socket,
-                        SocketOptionName.SendTimeout, 60000);
-                }
-                catch { }
-
-                // TLS handshake before anything else; a PC that doesn't speak TLS
-                // (an old mc55.py) gets an alert and is dropped.
-                try { client.Client.Blocking = true; } catch { }   // FsTls expects a blocking socket
-                s = new TlsStream(client.Client);
                 bool authed = false;
 
                 while (running)
@@ -285,8 +270,7 @@ namespace MC55FileServer
             }
             finally
             {
-                try { if (s != null) s.Close(); } catch { }
-                try { client.Close(); } catch { }
+                try { s.Close(); } catch { }
                 Log("Client disconnected");
             }
         }

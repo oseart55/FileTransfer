@@ -1,7 +1,9 @@
 LIBRARY FsTls
 EXPORTS
 	FsTls_Init
+	FsTls_Listen
 	FsTls_Accept
+	FsTls_Stop
 	FsTls_Read
 	FsTls_Write
 	FsTls_Free

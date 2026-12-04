@@ -1,8 +1,10 @@
 /* FsTls.c - TLS 1.3 for File Server (FileServer.exe), backed by wolfSSL.
  *
- * File Server accepts a TCP connection, hands the socket to FsTls_Accept, and
- * from then on reads and writes through FsTls_Read / FsTls_Write, so every
- * byte (the PIN included) is encrypted.
+ * FsTls owns File Server's network side: it listens on the port, accepts each
+ * PC with its own Winsock sockets (the .NET Compact Framework's Socket.Handle
+ * isn't a Winsock socket, so .NET sockets can't be handed over), runs the TLS
+ * handshake, and from then on File Server reads and writes through
+ * FsTls_Read / FsTls_Write, so every byte (the PIN included) is encrypted.
  *
  * The device proves who it is with its own key: an ECDSA P-256 key and a
  * self-signed certificate made on first run and kept next to the exe
@@ -11,10 +13,12 @@
  * the device and remembers it after that.
  *
  *   int   FsTls_Init(dir, fingerprint, size)   load or make the key; 0 = ok
- *   void* FsTls_Accept(socket, &error)         TLS handshake on an accepted socket
+ *   int   FsTls_Listen(port)                   start listening; 0 = ok
+ *   void* FsTls_Accept(&error)                 wait for a PC, TLS handshake; NULL = failed
+ *   void  FsTls_Stop()                         stop listening (wakes a waiting Accept)
  *   int   FsTls_Read(h, buf, len)              >0 bytes, 0 closed, <0 error
  *   int   FsTls_Write(h, buf, len)             len, or <0 error
- *   void  FsTls_Free(h)                        close_notify and free (not the socket)
+ *   void  FsTls_Free(h)                        close_notify, close the socket, free
  *   int   FsTls_ErrorText(error, buf, size)    readable text for an error code
  */
 #include <wolfssl/wolfcrypt/settings.h>
@@ -35,6 +39,10 @@
   #include <errno.h>
   #include <sys/socket.h>
   #include <sys/select.h>
+  #include <netinet/in.h>
+  #include <unistd.h>
+  #define closesocket close
+  #define INVALID_SOCKET (-1)
   #define FSTLS_API
   typedef int SOCKET;
   #define SOCK_LAST_ERROR()  errno
@@ -53,10 +61,12 @@
 #define FSTLS_E_SETUP    -1002   /* wolfSSL setup failed                 */
 #define FSTLS_E_NOINIT   -1003   /* FsTls_Init wasn't called / failed    */
 #define FSTLS_E_SOCKET   -20000  /* -20000 - n: socket error n (WSAGetLastError) */
+#define FSTLS_E_LISTEN   -40000  /* -40000 - n: listening failed with socket error n */
 
 #define IO_WAIT_SECONDS  300     /* give up on a silent PC after 5 minutes, like File Server */
 
 static WOLFSSL_CTX* g_ctx;
+static volatile SOCKET g_listen = INVALID_SOCKET;
 static unsigned char g_cert[1024], g_key[256];
 static int g_certLen, g_keyLen;
 
@@ -282,23 +292,78 @@ static int session_error(Session* s, int ret)
     return err < 0 ? err : -1;
 }
 
-FSTLS_API void* FsTls_Accept(int sock, int* error)
+FSTLS_API int FsTls_Listen(int port)
+{
+    struct sockaddr_in a;
+    int one = 1;
+    SOCKET s;
+    if (g_listen != INVALID_SOCKET) return 0;
+    s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return FSTLS_E_LISTEN - SOCK_LAST_ERROR();
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&one, sizeof(one));
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons((unsigned short)port);
+    a.sin_addr.s_addr = htonl(INADDR_ANY);
+    if (bind(s, (struct sockaddr*)&a, sizeof(a)) != 0 || listen(s, 2) != 0) {
+        int e = SOCK_LAST_ERROR();
+        closesocket(s);
+        return FSTLS_E_LISTEN - e;
+    }
+    g_listen = s;
+    return 0;
+}
+
+FSTLS_API void FsTls_Stop(void)
+{
+    SOCKET s = g_listen;
+    g_listen = INVALID_SOCKET;
+    if (s != INVALID_SOCKET) closesocket(s);
+}
+
+static void set_timeout(SOCKET s, int option, int ms)
+{
+#ifdef FSTLS_HOST_TEST
+    struct timeval tv;
+    tv.tv_sec = ms / 1000;
+    tv.tv_usec = (ms % 1000) * 1000;
+    setsockopt(s, SOL_SOCKET, option, (const char*)&tv, sizeof(tv));
+#else
+    setsockopt(s, SOL_SOCKET, option, (const char*)&ms, sizeof(ms));
+#endif
+}
+
+/* Waits for the next PC and runs the TLS handshake. On failure *error says why:
+   <= FSTLS_E_LISTEN means listening itself failed (or FsTls_Stop was called);
+   anything else was just that one connection. */
+FSTLS_API void* FsTls_Accept(int* error)
 {
     Session* s;
+    SOCKET c, l = g_listen;
     int ret;
     if (error) *error = 0;
     if (!g_ctx) { if (error) *error = FSTLS_E_NOINIT; return NULL; }
+    if (l == INVALID_SOCKET) { if (error) *error = FSTLS_E_LISTEN; return NULL; }
+    c = accept(l, NULL, NULL);
+    if (c == INVALID_SOCKET) { if (error) *error = FSTLS_E_LISTEN - SOCK_LAST_ERROR(); return NULL; }
+
+    /* Drop a PC that goes silent for 5 minutes (e.g. it lost Wi-Fi) or stops
+       reading for a minute, or this one-client-at-a-time server would hang. */
+    set_timeout(c, SO_RCVTIMEO, 300000);
+    set_timeout(c, SO_SNDTIMEO, 60000);
+
     s = (Session*)calloc(1, sizeof(Session));
-    if (!s) { if (error) *error = FSTLS_E_SETUP; return NULL; }
-    s->sock = (SOCKET)sock;
+    if (!s) { closesocket(c); if (error) *error = FSTLS_E_SETUP; return NULL; }
+    s->sock = c;
     s->ssl = wolfSSL_new(g_ctx);
-    if (!s->ssl) { free(s); if (error) *error = FSTLS_E_SETUP; return NULL; }
+    if (!s->ssl) { closesocket(c); free(s); if (error) *error = FSTLS_E_SETUP; return NULL; }
     wolfSSL_SetIOReadCtx(s->ssl, s);
     wolfSSL_SetIOWriteCtx(s->ssl, s);
     ret = wolfSSL_accept(s->ssl);
     if (ret != WOLFSSL_SUCCESS) {
         if (error) *error = session_error(s, ret);
         wolfSSL_free(s->ssl);
+        closesocket(c);
         free(s);
         return NULL;
     }
@@ -334,6 +399,7 @@ FSTLS_API void FsTls_Free(void* h)
     if (!s) return;
     if (!s->sockErr) wolfSSL_shutdown(s->ssl);
     wolfSSL_free(s->ssl);
+    closesocket(s->sock);
     free(s);
 }
 
@@ -353,6 +419,8 @@ static const char* socket_error_name(int e)
     case WSAENOTCONN:       return "not connected";
     case WSAENETDOWN:       return "network down";
     case WSAEINVAL:         return "invalid argument";
+    case WSAEADDRINUSE:     return "port in use (is File Server already running?)";
+    case WSAEINTR:          return "interrupted";
     default:                return "";
     }
 #endif
@@ -367,6 +435,13 @@ FSTLS_API int FsTls_ErrorText(int error, char* buf, int size)
     case FSTLS_E_SETUP:  t = "TLS setup failed"; break;
     case FSTLS_E_NOINIT: t = "TLS isn't set up"; break;
     default:
+        if (error <= FSTLS_E_LISTEN) {
+            int e = FSTLS_E_LISTEN - error;
+            const char* name = socket_error_name(e);
+            if (e == 0) sprintf(buf, "not listening");
+            else sprintf(buf, size > 80 ? "listening failed, socket error %d%s%s" : "socket error %d", e, *name ? ": " : "", name);
+            return (int)strlen(buf);
+        }
         if (error <= FSTLS_E_SOCKET) {
             int e = FSTLS_E_SOCKET - error;
             const char* name = socket_error_name(e);
